@@ -28,7 +28,9 @@ import {
   lazy,
   undefinedType,
   nullType,
-  snapshotProcessor
+  snapshotProcessor,
+  object,
+  attach
 } from "../internal"
 
 export const types = {
@@ -53,6 +55,8 @@ export const types = {
   Date: DatePrimitive,
   map,
   array,
+  dynamicObject: object,
+  attach,
   frozen,
   identifier,
   identifierNumber,

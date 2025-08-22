@@ -28,7 +28,8 @@ import {
   assertIsType,
   isValidIdentifier,
   IStateTreeNode,
-  devMode
+  devMode,
+  getStateTreeNodeSafe
 } from "../../internal"
 
 export type OnReferenceInvalidatedEvent<STN extends IAnyStateTreeNode> = {
@@ -53,6 +54,14 @@ function getInvalidationCause(hook: Hook): "detach" | "destroy" | undefined {
     default:
       return undefined
   }
+}
+
+function hasValidReference(types: any[], identifier: string | number, context: any): boolean {
+  return Array.isArray(types)
+    ? types.some((type) =>
+        context.refRoot.identifierCache.has(type, normalizeIdentifier(identifier))
+      )
+    : context.refRoot.identifierCache.has(types, normalizeIdentifier(identifier))
 }
 
 /** @hidden */
@@ -117,6 +126,67 @@ class StoredReference<IT extends IAnyType> {
   }
 }
 
+class MultiStoredReference<IT extends IAnyType> {
+  readonly identifier!: ReferenceIdentifier
+  node!: AnyNode
+
+  private resolvedReference?: {
+    node: AnyObjectNode
+    lastCacheModification: string
+  }
+
+  constructor(value: ReferenceT<IT> | ReferenceIdentifier, private readonly targetTypes: IT[]) {
+    if (isValidIdentifier(value)) {
+      this.identifier = value
+    } else if (isStateTreeNode(value)) {
+      const targetNode = getStateTreeNode(value)
+      if (!targetNode.identifierAttribute)
+        throw new MstError(`Can only store references with a defined identifier attribute.`)
+      const id = targetNode.unnormalizedIdentifier
+      if (id === null || id === undefined) {
+        throw new MstError(`Can only store references to tree nodes with a defined identifier.`)
+      }
+      this.identifier = id
+    } else {
+      throw new MstError(`Can only store references to tree nodes or identifiers, got: '${value}'`)
+    }
+  }
+
+  private updateResolvedReference(node: any) {
+    const normalizedId = normalizeIdentifier(this.identifier)
+    const root = node.refRoot
+    const lastCacheModification = root.identifierCache!.getLastCacheModificationPerId(normalizedId)
+    if (
+      !this.resolvedReference ||
+      this.resolvedReference.lastCacheModification !== lastCacheModification
+    ) {
+      const { targetTypes } = this
+      // reference was initialized with the identifier of the target
+      let target: AnyObjectNode
+      const isTargetType = targetTypes.some((targetType) => {
+        target = root.identifierCache!.resolve(targetType, normalizedId)
+        return !!target
+      })
+
+      if (!isTargetType) {
+        throw new InvalidReferenceError(
+          `[mobx-state-tree] Failed to resolve reference '${this.identifier}' to type (from node: ${node.path})`
+        )
+      }
+
+      this.resolvedReference = {
+        node: target!,
+        lastCacheModification: lastCacheModification
+      }
+    }
+  }
+
+  get resolvedValue(): ReferenceT<IT> {
+    this.updateResolvedReference(this.node)
+    return this.resolvedReference!.node.value
+  }
+}
+
 /**
  * @internal
  * @hidden
@@ -142,7 +212,7 @@ export abstract class BaseReferenceType<IT extends IAnyComplexType> extends Simp
 
   constructor(
     protected readonly targetType: IT,
-    private readonly onInvalidated?: OnReferenceInvalidated<ReferenceT<IT>>
+    protected readonly onInvalidated?: OnReferenceInvalidated<ReferenceT<IT>>
   ) {
     super(`reference(${targetType.name})`)
   }
@@ -165,7 +235,7 @@ export abstract class BaseReferenceType<IT extends IAnyComplexType> extends Simp
         )
   }
 
-  private fireInvalidated(
+  protected fireInvalidated(
     cause: "detach" | "destroy" | "invalidSnapshotReference",
     storedRefNode: this["N"],
     referenceId: ReferenceIdentifier,
@@ -207,7 +277,7 @@ export abstract class BaseReferenceType<IT extends IAnyComplexType> extends Simp
     })
   }
 
-  private addTargetNodeWatcher(
+  protected addTargetNodeWatcher(
     storedRefNode: this["N"],
     referenceId: ReferenceIdentifier
   ): IDisposer | undefined {
@@ -438,6 +508,115 @@ export class CustomReferenceType<IT extends IAnyComplexType> extends BaseReferen
   }
 }
 
+/**
+ * @internal
+ * @hidden
+ */
+export class MultiReferenceType<IT extends IAnyComplexType> extends IdentifierReferenceType<IT> {
+  constructor(targetType: IT[], onInvalidated?: OnReferenceInvalidated<ReferenceT<IT>>) {
+    super(targetType as any, onInvalidated)
+  }
+
+  instantiate(
+    parent: AnyObjectNode | null,
+    subpath: string,
+    environment: any,
+    initialValue: this["C"] | this["T"]
+  ): this["N"] {
+    const identifier = isStateTreeNode(initialValue) ? getIdentifier(initialValue)! : initialValue
+    const storedRef = new MultiStoredReference(initialValue, this.targetType as any)
+    const storedRefNode: this["N"] & { refRoot?: AnyNode } = createScalarNode(
+      this,
+      parent,
+      subpath,
+      environment,
+      storedRef as any
+    )
+
+    const refRoot = getStateTreeNodeSafe(storedRefNode.root.environment.refRoot)
+    if (!refRoot) {
+      throw new Error("Attach instance not registered in refRoot")
+    }
+
+    storedRefNode.refRoot = refRoot
+    storedRef.node = storedRefNode
+    this.watchTargetNodeForInvalidations(storedRefNode, identifier as string)
+    return storedRefNode
+  }
+
+  isAssignableFrom(type: IAnyType): boolean {
+    return Array.isArray(this.targetType)
+      ? this.targetType.some((target) => type.isAssignableFrom(target))
+      : type.isAssignableFrom(this.targetType)
+  }
+
+  watchTargetNodeForInvalidations(storedRefNode: this["N"], identifier: ReferenceIdentifier): void {
+    if (!this.onInvalidated) {
+      return
+    }
+
+    let onRefTargetDestroyedHookDisposer: IDisposer | undefined
+
+    // get rid of the watcher hook when the stored ref node is destroyed
+    // detached is ignored since scalar nodes (where the reference resides) cannot be detached
+    storedRefNode.registerHook(Hook.beforeDestroy, () => {
+      if (onRefTargetDestroyedHookDisposer) {
+        onRefTargetDestroyedHookDisposer()
+      }
+    })
+
+    const startWatching = (sync: boolean) => {
+      // re-create hook in case the stored ref gets reattached
+      if (onRefTargetDestroyedHookDisposer) {
+        onRefTargetDestroyedHookDisposer()
+      }
+
+      // make sure the target node is actually there and initialized
+      const storedRefParentNode = storedRefNode.parent
+      const storedRefParentValue = storedRefParentNode && storedRefParentNode.storedValue
+      if (storedRefParentNode && storedRefParentNode.isAlive && storedRefParentValue) {
+        const refTargetNodeExists = hasValidReference(
+          this.targetType as any,
+          identifier,
+          storedRefNode
+        )
+
+        if (!refTargetNodeExists) {
+          // we cannot change the reference in sync mode
+          // since we are in the middle of a reconciliation/instantiation and the change would be overwritten
+          // for those cases just let the wrong reference be assigned and fail upon usage
+          // (like current references do)
+          // this means that effectively this code will only run when it is created from a snapshot
+          if (!sync) {
+            this.fireInvalidated("invalidSnapshotReference", storedRefNode, identifier, null)
+          }
+        } else {
+          onRefTargetDestroyedHookDisposer = this.addTargetNodeWatcher(storedRefNode, identifier)
+        }
+      }
+    }
+
+    if (storedRefNode.state === NodeLifeCycle.FINALIZED) {
+      // already attached, so the whole tree is ready
+      startWatching(true)
+    } else {
+      if (!storedRefNode.isRoot) {
+        // start watching once the whole tree is ready
+        storedRefNode.root.registerHook(Hook.afterCreationFinalization, () => {
+          // make sure to attach it so it can start listening
+          if (storedRefNode.parent) {
+            storedRefNode.parent.createObservableInstanceIfNeeded()
+          }
+        })
+      }
+      // start watching once the node is attached somewhere / parent changes
+      storedRefNode.registerHook(Hook.afterAttach, () => {
+        startWatching(false)
+      })
+    }
+  }
+}
+
 export interface ReferenceOptionsGetSet<IT extends IAnyComplexType> {
   get(identifier: ReferenceIdentifier, parent: IAnyStateTreeNode | null): ReferenceT<IT>
   set(value: ReferenceT<IT>, parent: IAnyStateTreeNode | null): ReferenceIdentifier
@@ -566,4 +745,23 @@ export function safeReference<IT extends IAnyComplexType>(
   } else {
     return maybe(refType)
   }
+}
+
+export function multiReference<IT extends IAnyComplexType>(
+  subType: IT[],
+  options?: (ReferenceOptionsGetSet<IT> | {}) & {
+    onInvalidated?: OnReferenceInvalidated<ReferenceT<IT>>
+  }
+): IMaybe<IReferenceType<IT>> {
+  subType.forEach((type) => assertIsType(type, 1))
+
+  const onInvalidated: OnReferenceInvalidated<ReferenceT<IT>> = (ev) => {
+    if (options && options.onInvalidated) {
+      options.onInvalidated(ev)
+    }
+    ev.removeRef()
+  }
+
+  const referenceType = new MultiReferenceType(subType, onInvalidated)
+  return maybe(referenceType)
 }
